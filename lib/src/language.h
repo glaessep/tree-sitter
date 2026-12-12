@@ -11,6 +11,7 @@ extern "C" {
 #define ts_builtin_sym_error_repeat (ts_builtin_sym_error - 1)
 
 #define LANGUAGE_VERSION_WITH_RESERVED_WORDS 15
+#define LANGUAGE_VERSION_WITH_REPETITION_INFO 16
 #define LANGUAGE_VERSION_WITH_PRIMARY_STATES 14
 
 typedef struct {
@@ -49,6 +50,26 @@ const TSLanguage *ts_language_copy_without_callbacks(const TSLanguage *self);
 #ifdef __wasm__
 uint32_t ts_language_current_context_id(void);
 #endif
+
+static inline uint32_t ts_language_single_symbol_repetition_count(const TSLanguage *self) {
+  return self->abi_version >= LANGUAGE_VERSION_WITH_REPETITION_INFO
+    ? self->single_symbol_repetition_count
+    : 0;
+}
+
+// Whether `symbol` is a repetition whose every item is a single symbol. The generator lists these
+// in ascending order.
+static inline bool ts_language_is_single_symbol_repetition(const TSLanguage *self, TSSymbol symbol) {
+  uint32_t low = 0;
+  uint32_t high = ts_language_single_symbol_repetition_count(self);
+  while (low < high) {
+    uint32_t middle = low + (high - low) / 2;
+    TSSymbol entry = self->single_symbol_repetitions[middle];
+    if (entry == symbol) return true;
+    if (entry < symbol) low = middle + 1; else high = middle;
+  }
+  return false;
+}
 
 static inline const TSParseAction *ts_language_actions(
   const TSLanguage *self,

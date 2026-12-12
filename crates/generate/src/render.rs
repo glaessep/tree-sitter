@@ -30,6 +30,7 @@ const SMALL_STATE_THRESHOLD: usize = 64;
 pub const ABI_VERSION_MIN: usize = 14;
 pub const ABI_VERSION_MAX: usize = LANGUAGE_VERSION;
 const ABI_VERSION_WITH_RESERVED_WORDS: usize = 15;
+const ABI_VERSION_WITH_REPETITION_INFO: usize = 16;
 
 pub type RenderResult<T> = Result<T, RenderError>;
 
@@ -148,6 +149,13 @@ impl Generator {
 
         if self.abi_version >= ABI_VERSION_WITH_RESERVED_WORDS && !self.supertype_map.is_empty() {
             self.add_supertype_map();
+        }
+
+        let single_symbol_repetitions = self.single_symbol_repetitions();
+        if self.abi_version >= ABI_VERSION_WITH_REPETITION_INFO
+            && !single_symbol_repetitions.is_empty()
+        {
+            self.add_single_symbol_repetitions(&single_symbol_repetitions);
         }
 
         let buffer_offset_before_lex_functions = self.buffer.len();
@@ -680,6 +688,62 @@ impl Generator {
     /// The "primary state" for a given state is the first encountered state that behaves
     /// identically with respect to query analysis. We derive this by keeping track of the `core_id`
     /// for each state and treating the first state with a given `core_id` as primary.
+    /// The repetition symbols whose every item is a single symbol, in the order of their ids.
+    ///
+    /// Expanding `repeat(x)` gives an auxiliary symbol `r` with the productions `r -> r r` and
+    /// `r -> x`, one `r -> ...` per alternative of `x`. When every alternative is one symbol, each
+    /// child of an `r` node is a whole item or another `r` node, however the tree is balanced.
+    /// A symbol that is inlined stands for its own steps, so it does not count as one symbol.
+    fn single_symbol_repetitions(&self) -> Vec<Symbol> {
+        let mut result = Vec::new();
+        for (index, variable) in self.syntax_grammar.variables.iter().enumerate() {
+            if variable.kind != VariableType::Auxiliary {
+                continue;
+            }
+            let symbol = Symbol::non_terminal(index);
+            if !self.symbol_order.contains_key(&symbol) {
+                continue;
+            }
+            let is_join = |steps: &[crate::grammars::ProductionStep]| {
+                steps.len() == 2 && steps.iter().all(|step| step.symbol() == symbol)
+            };
+            let mut has_join = false;
+            let mut items_are_single = true;
+            for id in self.syntax_grammar.variable_prod_ids(index) {
+                let steps = self.syntax_grammar.production(id).steps;
+                if is_join(steps) {
+                    has_join = true;
+                } else if steps.len() != 1
+                    || self
+                        .syntax_grammar
+                        .variables_to_inline
+                        .contains(&steps[0].symbol())
+                {
+                    items_are_single = false;
+                }
+            }
+            if has_join && items_are_single {
+                result.push(symbol);
+            }
+        }
+        result.sort_by_key(|symbol| self.symbol_order[symbol]);
+        result
+    }
+
+    fn add_single_symbol_repetitions(&mut self, symbols: &[Symbol]) {
+        add_line!(
+            self,
+            "static const TSSymbol ts_single_symbol_repetitions[] = {{"
+        );
+        indent!(self);
+        for symbol in symbols {
+            add_line!(self, "{},", self.symbol_ids[symbol]);
+        }
+        dedent!(self);
+        add_line!(self, "}};");
+        add_line!(self, "");
+    }
+
     fn add_primary_state_id_list(&mut self) {
         add_line!(
             self,
@@ -1690,6 +1754,18 @@ impl Generator {
             add_line!(self, ".patch_version = {},", metadata.patch);
             dedent!(self);
             add_line!(self, "}},");
+        }
+
+        if self.abi_version >= ABI_VERSION_WITH_REPETITION_INFO {
+            add_line!(self, ".repetition_info_tag = TS_REPETITION_INFO_TAG,");
+            let count = self.single_symbol_repetitions().len();
+            add_line!(self, ".single_symbol_repetition_count = {count},");
+            if count > 0 {
+                add_line!(
+                    self,
+                    ".single_symbol_repetitions = ts_single_symbol_repetitions,"
+                );
+            }
         }
 
         dedent!(self);

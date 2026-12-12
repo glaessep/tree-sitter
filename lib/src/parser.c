@@ -86,6 +86,9 @@ typedef struct {
   uint32_t byte_index;
 } TokenCache;
 
+typedef Array(StackEntry) StackEntryArray;
+typedef Array(uint32_t) IndexArray;
+
 struct TSParser {
   Lexer lexer;
   Stack *stack;
@@ -111,6 +114,14 @@ struct TSParser {
   bool has_scanner_error;
   bool canceled_balancing;
   bool has_error;
+  // For each parse state: 0 if not yet known, 1 if it has no goto on a repetition whose every
+  // item is a single symbol, 2 if it has one.
+  Array(uint8_t) repetition_goto_cache;
+  StackEntryArray adopt_path;
+  StackEntryArray adopt_walk;
+  StackEntryArray adopt_piece_paths;
+  IndexArray adopt_piece_path_starts;
+  StackEntryArray adopt_resume;
 };
 
 typedef struct {
@@ -1595,6 +1606,278 @@ static bool ts_parser__check_progress(TSParser *self, Subtree *lookahead, const 
   return true;
 }
 
+// Whether `state` has a goto on a repetition whose every item is a single symbol. The answer
+// depends only on the language, so it is computed once per state and kept.
+static bool ts_parser__state_has_repetition_goto(TSParser *self, TSStateId state) {
+  if (state >= self->repetition_goto_cache.size) return false;
+  uint8_t *entry = array_get(&self->repetition_goto_cache, state);
+  if (*entry == 0) {
+    *entry = 1;
+    for (uint32_t i = 0; i < self->language->single_symbol_repetition_count; i++) {
+      TSSymbol repetition = self->language->single_symbol_repetitions[i];
+      if (ts_language_next_state(self->language, state, repetition) != 0) {
+        *entry = 2;
+        break;
+      }
+    }
+  }
+  return *entry == 2;
+}
+
+// Whether the old parse reached `item` in `state`, as a whole item of `repetition`, in a way that
+// a fresh parse at the same position would repeat.
+static bool ts_parser__can_adopt_item(
+  const TSParser *self,
+  Subtree item,
+  TSSymbol repetition,
+  TSStateId state
+) {
+  return
+    ts_subtree_child_count(item) > 0 &&
+    ts_subtree_symbol(item) != repetition &&
+    !ts_subtree_extra(item) &&
+    !ts_subtree_has_changes(item) &&
+    !ts_subtree_is_fragile(item) &&
+    ts_subtree_error_cost(item) == 0 &&
+    ts_subtree_parse_state(item) == state &&
+    ts_language_is_single_symbol_repetition(self->language, repetition) &&
+    ts_language_next_state(self->language, state, repetition) != 0;
+}
+
+// Whether a token is lexed the same way in both states.
+static bool ts_parser__same_lex_mode(const TSParser *self, TSStateId a, TSStateId b) {
+  TSLexerMode mode_a = ts_language_lex_mode_for_state(self->language, a);
+  TSLexerMode mode_b = ts_language_lex_mode_for_state(self->language, b);
+  return
+    mode_a.lex_state != (uint16_t)-1 &&
+    mode_a.lex_state == mode_b.lex_state &&
+    mode_a.external_lex_state == mode_b.external_lex_state &&
+    mode_a.reserved_word_set_id == mode_b.reserved_word_set_id;
+}
+
+// A shift is about to happen at `position` in `state`. Look in the old tree for an item of a
+// repetition that starts at `position`, and that the old parse reached in the same state, with
+// the same external scanner state and with a single stack version. A fresh parse reads the same
+// unchanged bytes after it the same way, so the old items that follow it in the repetition parse
+// the same way too. Join the item and the unchanged old subtrees after it into new repetition
+// nodes, without taking the old subtrees apart, and return the result as `run`.
+//
+// The repetition must be one whose every item is a single symbol: then any sequence of its items
+// is a valid repetition node, however the items are grouped. The run always leaves its last item
+// to the normal parse, so the token after the run is lexed and parsed as in a fresh parse.
+static bool ts_parser__adopt_repetition_run(
+  TSParser *self,
+  StackVersion version,
+  TSStateId lex_state,
+  TSStateId state,
+  uint32_t position,
+  Subtree *run,
+  TSStateId *run_state
+) {
+  if (
+    !self->old_tree.ptr ||
+    !ts_parser__state_has_repetition_goto(self, state) ||
+    ts_stack_version_count(self->stack) != 1 ||
+    self->included_range_differences.size > 0
+  ) return false;
+
+  // Descend the old tree to the outermost item that starts at `position` and can be adopted.
+  // In some states the parser reduces an item into a repetition node of its own before it joins
+  // two repetition nodes. Then the run starts with that repetition node, as in the old tree.
+  StackEntryArray *path = &self->adopt_path;
+  array_clear(path);
+  array_push(path, ((StackEntry) {.tree = self->old_tree, .child_index = 0, .byte_offset = 0}));
+  Subtree tree = self->old_tree;
+  uint32_t offset = 0;
+  Subtree last_external_token = NULL_SUBTREE;
+  Subtree item = NULL_SUBTREE;
+  TSSymbol repetition = 0;
+  for (;;) {
+    uint32_t child_count = ts_subtree_child_count(tree);
+    uint32_t child_offset = offset;
+    uint32_t index = 0;
+    for (; index < child_count; index++) {
+      Subtree child = ts_subtree_children(tree)[index];
+      uint32_t end = child_offset + ts_subtree_total_bytes(child);
+      if (end > position) break;
+      if (ts_subtree_has_external_tokens(child)) {
+        last_external_token = ts_subtree_last_external_token(child);
+      }
+      child_offset = end;
+    }
+    if (index == child_count) return false;
+    Subtree child = ts_subtree_children(tree)[index];
+    array_push(path, ((StackEntry) {.tree = child, .child_index = index, .byte_offset = child_offset}));
+    if (
+      child_offset == position &&
+      ts_parser__can_adopt_item(self, child, ts_subtree_symbol(tree), state)
+    ) {
+      repetition = ts_subtree_symbol(tree);
+      if (child_count == 1) {
+        if (ts_subtree_parse_state(tree) != state) return false;
+        (void)array_pop(path);
+        item = tree;
+      } else {
+        item = child;
+        offset = child_offset;
+      }
+      break;
+    }
+    tree = child;
+    offset = child_offset;
+  }
+  TSStateId after_run = ts_language_next_state(self->language, state, repetition);
+
+  if (!ts_subtree_external_scanner_state_eq(
+    last_external_token,
+    ts_stack_last_external_token(self->stack, version)
+  )) return false;
+
+  // The item's first token was lexed in a state with the same lexer mode as the current one.
+  if (!ts_parser__same_lex_mode(self, lex_state, ts_subtree_leaf_parse_state(item))) return false;
+
+  // Collect the pieces of the old run after the item, in byte order: walk right from the item,
+  // inside its outermost repetition node. An unchanged subtree is a piece. A changed repetition
+  // node is entered, so the unchanged items in it still count. Any other changed subtree, or an
+  // error, ends the walk. Each piece keeps its path from the root.
+  uint32_t item_depth = path->size - 1;
+  uint32_t outer_depth = item_depth;
+  while (outer_depth > 0 && ts_subtree_symbol(array_get(path, outer_depth - 1)->tree) == repetition) {
+    outer_depth--;
+  }
+  StackEntryArray *walk = &self->adopt_walk;
+  StackEntryArray *piece_paths = &self->adopt_piece_paths;
+  IndexArray *piece_path_starts = &self->adopt_piece_path_starts;
+  SubtreeArray *pieces = &self->scratch_trees;
+  array_assign(walk, path);
+  array_clear(piece_paths);
+  array_clear(piece_path_starts);
+  array_clear(pieces);
+  uint32_t piece_offset = offset + ts_subtree_total_bytes(item);
+  bool move_right = true;
+  for (;;) {
+    if (move_right) {
+      bool moved = false;
+      while (walk->size - 1 > outer_depth) {
+        StackEntry *top = array_back(walk);
+        Subtree parent = array_get(walk, walk->size - 2)->tree;
+        uint32_t index = top->child_index + 1;
+        if (index < ts_subtree_child_count(parent)) {
+          *top = (StackEntry) {
+            .tree = ts_subtree_children(parent)[index],
+            .child_index = index,
+            .byte_offset = piece_offset,
+          };
+          moved = true;
+          break;
+        }
+        (void)array_pop(walk);
+      }
+      if (!moved) break;
+    }
+    Subtree node = array_back(walk)->tree;
+    if (ts_subtree_error_cost(node) > 0) break;
+    if (!ts_subtree_has_changes(node)) {
+      array_push(pieces, node);
+      array_push(piece_path_starts, piece_paths->size);
+      array_extend(piece_paths, walk->size, walk->contents);
+      piece_offset += ts_subtree_total_bytes(node);
+      move_right = true;
+    } else if (ts_subtree_symbol(node) == repetition && ts_subtree_child_count(node) > 0) {
+      array_push(walk, ((StackEntry) {
+        .tree = ts_subtree_children(node)[0],
+        .child_index = 0,
+        .byte_offset = piece_offset,
+      }));
+      move_right = false;
+    } else {
+      break;
+    }
+  }
+
+  // Give items back to the normal parse from the end of the run: always the last one, and then
+  // more, until the item right after the run, which the normal parse resumes at, is a node that
+  // is not fragile, and its first token was lexed in a state with the same lexer mode as the
+  // state after the run.
+  // - With the same lexer mode, the normal parse lexes that token as the old parse did.
+  // - The old parse reduced that item with one stack version alive, and with no other path
+  //   through it. Any other version that crossed the end of the run ended inside the item, on
+  //   unchanged bytes, so it ends the same way in a fresh parse and changes nothing.
+  // Giving an item back splits the last piece into its children along its right edge. The run
+  // does not end with an extra.
+  StackEntryArray *resume = &self->adopt_resume;
+  bool found_end = false;
+  while (!found_end && pieces->size > 0) {
+    Subtree last = array_pop(pieces);
+    uint32_t start = array_pop(piece_path_starts);
+    array_clear(walk);
+    array_extend(walk, piece_paths->size - start, array_get(piece_paths, start));
+    piece_paths->size = start;
+    while (ts_subtree_symbol(last) == repetition && ts_subtree_child_count(last) > 0) {
+      uint32_t child_count = ts_subtree_child_count(last);
+      uint32_t child_offset = array_back(walk)->byte_offset;
+      for (uint32_t i = 0; i + 1 < child_count; i++) {
+        Subtree child = ts_subtree_children(last)[i];
+        array_push(pieces, child);
+        array_push(piece_path_starts, piece_paths->size);
+        array_extend(piece_paths, walk->size, walk->contents);
+        array_push(piece_paths, ((StackEntry) {.tree = child, .child_index = i, .byte_offset = child_offset}));
+        child_offset += ts_subtree_total_bytes(child);
+      }
+      last = ts_subtree_children(last)[child_count - 1];
+      array_push(walk, ((StackEntry) {.tree = last, .child_index = child_count - 1, .byte_offset = child_offset}));
+    }
+    array_assign(resume, walk);
+    found_end =
+      pieces->size > 0 &&
+      !ts_subtree_extra(*array_back(pieces)) &&
+      ts_subtree_child_count(last) > 0 &&
+      !ts_subtree_extra(last) &&
+      !ts_subtree_is_fragile(last) &&
+      ts_parser__same_lex_mode(self, after_run, ts_subtree_leaf_parse_state(last));
+  }
+  array_clear(piece_paths);
+  array_clear(piece_path_starts);
+  if (!found_end || pieces->size == 0) {
+    array_clear(pieces);
+    return false;
+  }
+
+  // Join the pieces from left to right. An extra goes into the next join, between its two
+  // repetition nodes, where the parser puts it too. A join is fragile, as the parser makes it.
+  ts_subtree_retain(item);
+  Subtree result = item;
+  SubtreeArray children = array_new();
+  for (uint32_t i = 0; i < pieces->size; i++) {
+    Subtree piece = *array_get(pieces, i);
+    ts_subtree_retain(piece);
+    if (children.size == 0) array_push(&children, result);
+    array_push(&children, piece);
+    if (ts_subtree_extra(piece)) continue;
+    MutableSubtree node = ts_subtree_new_node(repetition, &children, 0, self->language);
+    node.ptr->fragile_left = true;
+    node.ptr->fragile_right = true;
+    node.ptr->parse_state = TS_TREE_STATE_NONE;
+    result = ts_subtree_from_mut(node);
+    children = (SubtreeArray) array_new();
+  }
+  LOG(
+    "adopt_repetition_run sym:%s, pieces:%u, bytes:%u",
+    SYM_NAME(repetition), pieces->size, ts_subtree_total_bytes(result)
+  );
+  array_clear(pieces);
+
+  ReusableNode *reusable_node = &self->reusable_node;
+  array_assign(&reusable_node->stack, resume);
+  reusable_node->last_external_token = ts_subtree_has_external_tokens(result)
+    ? ts_subtree_last_external_token(result)
+    : last_external_token;
+
+  *run = result;
+  *run_state = after_run;
+  return true;
+}
+
 static bool ts_parser__advance(
   TSParser *self,
   StackVersion version,
@@ -1614,6 +1897,7 @@ static bool ts_parser__advance(
       self, version, &state, position, last_external_token, &table_entry
     );
   }
+  TSStateId lex_state = state;
 
   // If no node from the previous syntax tree could be reused, then try to
   // reuse the token previously returned by the lexer.
@@ -1676,6 +1960,23 @@ static bool ts_parser__advance(
           if (ts_subtree_child_count(lookahead) > 0) {
             ts_parser__breakdown_lookahead(self, &lookahead, state, &self->reusable_node);
             next_state = ts_language_next_state(self->language, state, ts_subtree_symbol(lookahead));
+          }
+
+          Subtree run;
+          TSStateId run_state;
+          if (
+            !action.shift.extra &&
+            ts_parser__adopt_repetition_run(self, version, lex_state, state, position, &run, &run_state)
+          ) {
+            // The run is not pending, so it is never broken down again.
+            ts_subtree_release(&self->tree_pool, lookahead);
+            ts_stack_push(self->stack, version, run, false, run_state);
+            if (ts_subtree_has_external_tokens(run)) {
+              ts_stack_set_last_external_token(
+                self->stack, version, ts_subtree_last_external_token(run)
+              );
+            }
+            return true;
           }
 
           ts_parser__shift(self, version, next_state, lookahead, action.shift.extra);
@@ -1989,6 +2290,12 @@ TSParser *ts_parser_new(void) {
   self->stack = ts_stack_new(&self->tree_pool);
   self->finished_tree = NULL_SUBTREE;
   self->reusable_node = reusable_node_new();
+  array_init(&self->repetition_goto_cache);
+  array_init(&self->adopt_path);
+  array_init(&self->adopt_walk);
+  array_init(&self->adopt_piece_paths);
+  array_init(&self->adopt_piece_path_starts);
+  array_init(&self->adopt_resume);
   self->dot_graph_file = NULL;
   self->language = NULL;
   self->has_scanner_error = false;
@@ -2026,6 +2333,12 @@ void ts_parser_delete(TSParser *self) {
   array_delete(&self->trailing_extras);
   array_delete(&self->trailing_extras2);
   array_delete(&self->scratch_trees);
+  array_delete(&self->repetition_goto_cache);
+  array_delete(&self->adopt_path);
+  array_delete(&self->adopt_walk);
+  array_delete(&self->adopt_piece_paths);
+  array_delete(&self->adopt_piece_path_starts);
+  array_delete(&self->adopt_resume);
   ts_free(self);
 }
 
@@ -2044,6 +2357,13 @@ bool ts_parser_set_language(TSParser *self, const TSLanguage *language) {
       language->abi_version < TREE_SITTER_MIN_COMPATIBLE_LANGUAGE_VERSION
     ) return false;
 
+    // A version-16 language from another generator may lay out the fields after `metadata`
+    // differently. Refuse it rather than read them.
+    if (
+      language->abi_version >= LANGUAGE_VERSION_WITH_REPETITION_INFO &&
+      language->repetition_info_tag != TS_REPETITION_INFO_TAG
+    ) return false;
+
     if (!ts_language_is_parseable(language)) return false;
 
     if (ts_language_is_wasm(language)) {
@@ -2055,6 +2375,10 @@ bool ts_parser_set_language(TSParser *self, const TSLanguage *language) {
   }
 
   self->language = ts_language_copy(language);
+  array_clear(&self->repetition_goto_cache);
+  if (language && ts_language_single_symbol_repetition_count(language) > 0) {
+    array_grow_by(&self->repetition_goto_cache, language->state_count);
+  }
   return true;
 }
 
