@@ -166,6 +166,9 @@ typedef struct {
   int32_t supertype_map_slices;
   int32_t supertype_map_entries;
   TSLanguageMetadata metadata;
+  uint32_t repetition_info_tag;
+  uint32_t single_symbol_repetition_count;
+  int32_t single_symbol_repetitions;
 } LanguageInWasmMemory;
 
 // LexerInWasmMemory - The memory layout of a `TSLexer` when compiled to wasm32.
@@ -557,6 +560,7 @@ static void delete_partially_loaded_language(
     ts_free((void *)language->primary_state_ids);
     ts_free((void *)language->public_symbol_map);
     ts_free((void *)language->reserved_words);
+    ts_free((void *)language->single_symbol_repetitions);
     ts_free((void *)language->small_parse_table);
     ts_free((void *)language->small_parse_table_map);
     ts_free((void *)language->supertype_map_entries);
@@ -1404,6 +1408,14 @@ const TSLanguage *ts_wasm_store_load_language(
     wasm_language.abi_version >= LANGUAGE_VERSION_WITH_RESERVED_WORDS &&
     wasm_language.supertype_count > 0;
 
+  bool has_repetition_info = wasm_language.abi_version >= LANGUAGE_VERSION_WITH_REPETITION_INFO;
+  if (has_repetition_info && wasm_language.repetition_info_tag != TS_REPETITION_INFO_TAG) {
+    wasm_error->kind = TSWasmErrorKindInstantiate;
+    format(&wasm_error->message, "incompatible language: unknown fields after the metadata");
+    goto error;
+  }
+  has_repetition_info = has_repetition_info && wasm_language.single_symbol_repetition_count > 0;
+
   int32_t addresses[] = {
     wasm_language.parse_table,
     wasm_language.small_parse_table,
@@ -1426,6 +1438,7 @@ const TSLanguage *ts_wasm_store_load_language(
     has_supertypes ? wasm_language.supertype_symbols : 0,
     has_supertypes ? wasm_language.supertype_map_entries : 0,
     has_supertypes ? wasm_language.supertype_map_slices : 0,
+    has_repetition_info ? wasm_language.single_symbol_repetitions : 0,
     wasm_language.external_token_count > 0 ? wasm_language.external_scanner.states : 0,
     wasm_language.external_token_count > 0 ? wasm_language.external_scanner.symbol_map : 0,
     wasm_language.external_token_count > 0 ? wasm_language.external_scanner.create : 0,
@@ -1575,6 +1588,20 @@ const TSLanguage *ts_wasm_store_load_language(
       &wasm_memory,
       wasm_language.supertype_map_entries,
       supertype_map_entry_count * sizeof(TSSymbol),
+      &valid_wasm_memory
+    );
+    if (!valid_wasm_memory) goto invalid_language_memory;
+  }
+
+  if (language->abi_version >= LANGUAGE_VERSION_WITH_REPETITION_INFO) {
+    language->repetition_info_tag = TS_REPETITION_INFO_TAG;
+  }
+  if (has_repetition_info) {
+    language->single_symbol_repetition_count = wasm_language.single_symbol_repetition_count;
+    language->single_symbol_repetitions = copy(
+      &wasm_memory,
+      wasm_language.single_symbol_repetitions,
+      wasm_language.single_symbol_repetition_count * sizeof(TSSymbol),
       &valid_wasm_memory
     );
     if (!valid_wasm_memory) goto invalid_language_memory;
@@ -2064,6 +2091,7 @@ void ts_wasm_language_release(const TSLanguage *self) {
     ts_free((void *)self->lex_modes);
     ts_free((void *)self->name);
     ts_free((void *)self->reserved_words);
+    ts_free((void *)self->single_symbol_repetitions);
     ts_free((void *)self->parse_actions);
     ts_free((void *)self->parse_table);
     ts_free((void *)self->primary_state_ids);

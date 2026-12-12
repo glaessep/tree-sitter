@@ -37,7 +37,9 @@ recovery state, what keywords were extracted, what states were split and why, an
 
 ### `--abi <VERSION>`
 
-The ABI to use for parser generation. The default is ABI 15, with ABI 14 being a supported target.
+The ABI to use for parser generation. The default is ABI 15, with ABI 14 and 16 being supported targets.
+ABI 16 adds the list of repetitions whose every item is a single symbol, which lets an edited parse
+reuse long unchanged runs of such a repetition.
 
 ### `--no-parser`
 

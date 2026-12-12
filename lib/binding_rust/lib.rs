@@ -457,6 +457,9 @@ pub struct QueryCapture<'tree> {
 pub enum LanguageError {
     Version(usize),
     NotParseable,
+    /// The language has an ABI version this library supports, but lays out the fields after its
+    /// metadata in a way this library does not know.
+    UnknownLayout,
     #[cfg(feature = "wasm")]
     Wasm,
 }
@@ -781,14 +784,13 @@ impl Parser {
             if !language.is_parseable() {
                 return Err(LanguageError::NotParseable);
             }
-            #[cfg_attr(
-                not(feature = "wasm"),
-                expect(unused_variables, reason = "only used when wasm feature is enabled")
-            )]
             let success = unsafe { ffi::ts_parser_set_language(self.0.as_ptr(), language.0) };
-            #[cfg(feature = "wasm")]
             if !success {
-                return Err(LanguageError::Wasm);
+                #[cfg(feature = "wasm")]
+                if language.is_wasm() {
+                    return Err(LanguageError::Wasm);
+                }
+                return Err(LanguageError::UnknownLayout);
             }
             Ok(())
         } else {
@@ -3909,6 +3911,12 @@ impl fmt::Display for LanguageError {
             }
             Self::NotParseable => {
                 write!(f, "Language cannot be used for parsing.")
+            }
+            Self::UnknownLayout => {
+                write!(
+                    f,
+                    "Language has fields after its metadata in an unknown layout."
+                )
             }
             #[cfg(feature = "wasm")]
             Self::Wasm => {

@@ -759,6 +759,227 @@ fn test_parsing_after_detecting_error_in_the_middle_of_a_string_token() {
     assert_eq!(tree3.root_node().to_sexp(), tree.root_node().to_sexp(),);
 }
 
+fn repetition_run_grammar(name: &str) -> String {
+    // `program` and `list` repeat a single symbol, `csv` repeats a sequence. Comments are extras,
+    // so they can sit between two items of a repetition. A `pair` may start a `tagged`, so after
+    // a `pair` the parser reduces it into a repetition node of its own before it joins two
+    // repetition nodes.
+    format!(
+        r##"{{
+            "name": "{name}",
+            "extras": [
+                {{"type": "PATTERN", "value": "\\s"}},
+                {{"type": "SYMBOL", "name": "comment"}}
+            ],
+            "rules": {{
+                "program": {{"type": "REPEAT", "content": {{"type": "CHOICE", "members": [
+                    {{"type": "SYMBOL", "name": "list"}},
+                    {{"type": "SYMBOL", "name": "pair"}},
+                    {{"type": "SYMBOL", "name": "tagged"}},
+                    {{"type": "SYMBOL", "name": "csv"}}
+                ]}}}},
+                "tagged": {{"type": "SEQ", "members": [
+                    {{"type": "SYMBOL", "name": "pair"}},
+                    {{"type": "STRING", "value": "!"}}
+                ]}},
+                "list": {{"type": "SEQ", "members": [
+                    {{"type": "STRING", "value": "["}},
+                    {{"type": "REPEAT", "content": {{"type": "SYMBOL", "name": "word"}}}},
+                    {{"type": "STRING", "value": "]"}}
+                ]}},
+                "pair": {{"type": "SEQ", "members": [
+                    {{"type": "STRING", "value": "("}},
+                    {{"type": "SYMBOL", "name": "word"}},
+                    {{"type": "SYMBOL", "name": "word"}},
+                    {{"type": "STRING", "value": ")"}}
+                ]}},
+                "csv": {{"type": "SEQ", "members": [
+                    {{"type": "STRING", "value": "{{"}},
+                    {{"type": "REPEAT1", "content": {{"type": "SEQ", "members": [
+                        {{"type": "SYMBOL", "name": "word"}},
+                        {{"type": "STRING", "value": ","}}
+                    ]}}}},
+                    {{"type": "STRING", "value": "}}"}}
+                ]}},
+                "word": {{"type": "PATTERN", "value": "[a-z]+"}},
+                "comment": {{"type": "PATTERN", "value": "#[^\\n]*"}}
+            }}
+        }}"##
+    )
+}
+
+fn repetition_run_source(item_count: usize) -> Vec<u8> {
+    const ITEMS: [&str; 5] = [
+        "[ab cd]\n",
+        "(ef gh)\n",
+        "{ij, kl,}\n",
+        "# note\n",
+        "(mn op)!\n",
+    ];
+    (0..item_count)
+        .map(|i| ITEMS[i % ITEMS.len()])
+        .collect::<String>()
+        .into_bytes()
+}
+
+/// How many nodes of each symbol a tree holds, hidden nodes included. The parser's error
+/// recovery counts these nodes, so an edited tree must hold as many as a fresh one.
+fn node_counts_by_symbol(tree: &tree_sitter::Tree) -> std::collections::BTreeMap<String, usize> {
+    let mut file = tempfile::tempfile().unwrap();
+    tree.print_dot_graph(&file);
+    let mut graph = String::new();
+    std::io::Seek::rewind(&mut file).unwrap();
+    std::io::Read::read_to_string(&mut file, &mut graph).unwrap();
+    let mut counts = std::collections::BTreeMap::new();
+    for line in graph.lines().filter(|line| line.starts_with("tree_")) {
+        if let Some(label) = line
+            .split("[label=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+        {
+            *counts.entry(label.to_string()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+#[test]
+fn test_generating_the_repetitions_of_single_symbols() {
+    let (_, parser_code) =
+        generate_parser(&repetition_run_grammar("test_repetition_list")).unwrap();
+    let list = parser_code
+        .split("ts_single_symbol_repetitions[] = {")
+        .nth(1)
+        .and_then(|rest| rest.split("};").next())
+        .expect("the parser lists its repetitions of single symbols");
+    let mut listed = list
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .collect::<Vec<_>>();
+    listed.sort_unstable();
+    assert_eq!(listed, ["aux_sym_list_repeat1", "aux_sym_program_repeat1"]);
+    assert!(parser_code.contains(".single_symbol_repetition_count = 2,"));
+    assert!(parser_code.contains(".repetition_info_tag = TS_REPETITION_INFO_TAG,"));
+}
+
+#[test]
+fn test_parsing_after_editing_one_item_of_a_long_repetition() {
+    let (parser_name, parser_code) =
+        generate_parser(&repetition_run_grammar("test_repetition_runs")).unwrap();
+    let language = get_test_language(&parser_name, &parser_code, None);
+
+    // How many times the parser processes a token after one edit in the middle of the file.
+    let steps_after_one_edit = |item_count: usize| {
+        let mut parser = Parser::new();
+        parser.set_language(&language).unwrap();
+        let mut source = repetition_run_source(item_count);
+        let mut tree = parser.parse(&source, None).unwrap();
+        let position = std::str::from_utf8(&source[source.len() / 2..])
+            .unwrap()
+            .find("[ab")
+            .unwrap()
+            + source.len() / 2
+            + 3;
+        let edit = Edit {
+            position,
+            deleted_length: 0,
+            inserted_text: b" xy".to_vec(),
+        };
+        perform_edit(&mut tree, &mut source, &edit).unwrap();
+
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log_writer = log.clone();
+        parser.set_logger(Some(Box::new(move |log_type, message| {
+            if log_type == LogType::Parse {
+                log_writer.lock().unwrap().push(message.to_string());
+            }
+        })));
+        let edited = parser.parse(&source, Some(&tree)).unwrap();
+        parser.set_logger(None);
+        let fresh = parser.parse(&source, None).unwrap();
+        assert_eq!(edited.root_node().to_sexp(), fresh.root_node().to_sexp());
+        assert_eq!(
+            node_counts_by_symbol(&edited),
+            node_counts_by_symbol(&fresh)
+        );
+
+        let log = log.lock().unwrap();
+        assert!(
+            log.iter()
+                .any(|line| line.starts_with("adopt_repetition_run"))
+        );
+        log.iter()
+            .filter(|line| line.starts_with("process"))
+            .count()
+    };
+
+    let short = steps_after_one_edit(300);
+    let long = steps_after_one_edit(3000);
+    assert!(
+        long <= short * 2,
+        "one edit took {short} steps in 300 items, {long} in 3000"
+    );
+}
+
+#[test]
+fn test_parsing_after_random_edits_of_a_repetition_equals_a_fresh_parse() {
+    let (parser_name, parser_code) =
+        generate_parser(&repetition_run_grammar("test_repetition_edits")).unwrap();
+    let language = get_test_language(&parser_name, &parser_code, None);
+    let mut parser = Parser::new();
+    parser.set_language(&language).unwrap();
+
+    const INSERTS: [&[u8]; 11] = [
+        b"[", b"]", b"(", b")", b"{", b"}", b",", b"!", b" ab", b"# c\n", b"\n",
+    ];
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut random = |n: usize| {
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        (seed.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as usize % n
+    };
+
+    let mut source = repetition_run_source(80);
+    let mut tree = parser.parse(&source, None).unwrap();
+    for i in 0..500 {
+        let position = random(source.len() + 1);
+        let deleted_length = random(4).min(source.len() - position);
+        let inserted_text = if random(4) == 0 {
+            Vec::new()
+        } else {
+            INSERTS[random(INSERTS.len())].to_vec()
+        };
+        let edit = Edit {
+            position,
+            deleted_length,
+            inserted_text,
+        };
+        perform_edit(&mut tree, &mut source, &edit).unwrap();
+        tree = parser.parse(&source, Some(&tree)).unwrap();
+        let fresh = parser.parse(&source, None).unwrap();
+        assert_eq!(
+            tree.root_node().to_sexp(),
+            fresh.root_node().to_sexp(),
+            "edit {i}: {:?}",
+            String::from_utf8_lossy(&source),
+        );
+    }
+}
+
+#[test]
+fn test_parser_refuses_a_language_with_unknown_fields_after_the_metadata() {
+    let (parser_name, parser_code) =
+        generate_parser(&repetition_run_grammar("test_repetition_unknown_tag")).unwrap();
+    let parser_code = parser_code.replace(
+        ".repetition_info_tag = TS_REPETITION_INFO_TAG,",
+        ".repetition_info_tag = 0,",
+    );
+    let language = get_test_language(&parser_name, &parser_code, None);
+    assert!(Parser::new().set_language(&language).is_err());
+}
+
 // Thread safety
 
 #[test]

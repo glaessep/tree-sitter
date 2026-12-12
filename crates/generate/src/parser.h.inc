@@ -149,7 +149,17 @@ struct TSLanguage {
   const TSMapSlice *supertype_map_slices;
   const TSSymbol *supertype_map_entries;
   TSLanguageMetadata metadata;
+  // Language version 16 and up. `repetition_info_tag` holds `TS_REPETITION_INFO_TAG`, so that a
+  // parser refuses a version-16 language whose fields after `metadata` are laid out differently.
+  uint32_t repetition_info_tag;
+  // The repetition symbols, in ascending order, whose every item is a single symbol. Each child
+  // of a node of such a symbol is a whole item or a node of the same symbol, so the parser can
+  // reuse an unchanged run of items without taking any of these nodes apart.
+  uint32_t single_symbol_repetition_count;
+  const TSSymbol *single_symbol_repetitions;
 };
+
+#define TS_REPETITION_INFO_TAG 0x52455031
 
 static inline bool set_contains(const TSCharacterRange *ranges, uint32_t len, int32_t lookahead) {
   uint32_t index = 0;
