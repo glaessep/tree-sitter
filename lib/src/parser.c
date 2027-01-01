@@ -89,6 +89,15 @@ typedef struct {
 typedef Array(StackEntry) StackEntryArray;
 typedef Array(uint32_t) IndexArray;
 
+// A part of an old repetition node that was already searched for the end of a run.
+typedef struct {
+  const SubtreeHeapData *repetition;
+  uint32_t end_byte;
+  TSStateId after_run;
+} AdoptSearch;
+
+typedef Array(AdoptSearch) AdoptSearchArray;
+
 struct TSParser {
   Lexer lexer;
   Stack *stack;
@@ -117,6 +126,7 @@ struct TSParser {
   // For each parse state: 0 if not yet known, 1 if it has no goto on a repetition whose every
   // item is a single symbol, 2 if it has one.
   Array(uint8_t) repetition_goto_cache;
+  AdoptSearchArray adopt_searches;
   StackEntryArray adopt_path;
   StackEntryArray adopt_walk;
   StackEntryArray adopt_piece_paths;
@@ -1745,6 +1755,13 @@ static bool ts_parser__adopt_repetition_run(
   while (outer_depth > 0 && ts_subtree_symbol(array_get(path, outer_depth - 1)->tree) == repetition) {
     outer_depth--;
   }
+  const SubtreeHeapData *outer = array_get(path, outer_depth)->tree.ptr;
+  AdoptSearchArray *searches = &self->adopt_searches;
+  while (searches->size > 0 && array_back(searches)->end_byte <= position) (void)array_pop(searches);
+  for (uint32_t i = 0; i < searches->size; i++) {
+    AdoptSearch *search = array_get(searches, i);
+    if (search->repetition == outer && search->after_run == after_run) return false;
+  }
   StackEntryArray *walk = &self->adopt_walk;
   StackEntryArray *piece_paths = &self->adopt_piece_paths;
   IndexArray *piece_path_starts = &self->adopt_piece_path_starts;
@@ -1794,6 +1811,14 @@ static bool ts_parser__adopt_repetition_run(
       break;
     }
   }
+
+  array_push(searches, ((AdoptSearch) {
+    .repetition = outer,
+    .end_byte = piece_offset,
+    .after_run = after_run,
+  }));
+
+  LOG("search_repetition_run sym:%s, bytes:%u", SYM_NAME(repetition), piece_offset - position);
 
   // Give items back to the normal parse from the end of the run: always the last one, and then
   // more, until the item right after the run, which the normal parse resumes at, is a node that
@@ -2291,6 +2316,7 @@ TSParser *ts_parser_new(void) {
   self->finished_tree = NULL_SUBTREE;
   self->reusable_node = reusable_node_new();
   array_init(&self->repetition_goto_cache);
+  array_init(&self->adopt_searches);
   array_init(&self->adopt_path);
   array_init(&self->adopt_walk);
   array_init(&self->adopt_piece_paths);
@@ -2334,6 +2360,7 @@ void ts_parser_delete(TSParser *self) {
   array_delete(&self->trailing_extras2);
   array_delete(&self->scratch_trees);
   array_delete(&self->repetition_goto_cache);
+  array_delete(&self->adopt_searches);
   array_delete(&self->adopt_path);
   array_delete(&self->adopt_walk);
   array_delete(&self->adopt_piece_paths);
@@ -2429,6 +2456,7 @@ void ts_parser_reset(TSParser *self) {
     self->old_tree = NULL_SUBTREE;
   }
 
+  array_clear(&self->adopt_searches);
   reusable_node_clear(&self->reusable_node);
   ts_lexer_reset(&self->lexer, length_zero());
   ts_stack_clear(self->stack);
