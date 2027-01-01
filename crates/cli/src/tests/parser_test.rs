@@ -922,6 +922,50 @@ fn test_parsing_after_editing_one_item_of_a_long_repetition() {
     );
 }
 
+/// A comment follows every item, and a reused run never ends right after a comment. So no item can
+/// end a run here. An edited parse must find that out once, not once per item.
+#[test]
+fn test_searching_a_repetition_without_a_reusable_run_only_once() {
+    let (parser_name, parser_code) =
+        generate_parser(&repetition_run_grammar("test_repetition_searches")).unwrap();
+    let language = get_test_language(&parser_name, &parser_code, None);
+
+    let searches_after_one_edit = |item_count: usize| {
+        const ITEM: &str = "[ab cd] # note\n";
+        let mut parser = Parser::new();
+        parser.set_language(&language).unwrap();
+        let mut source = ITEM.repeat(item_count).into_bytes();
+        let mut tree = parser.parse(&source, None).unwrap();
+        let edit = Edit {
+            position: item_count / 2 * ITEM.len() + 3,
+            deleted_length: 0,
+            inserted_text: b" xy".to_vec(),
+        };
+        perform_edit(&mut tree, &mut source, &edit).unwrap();
+
+        let searches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = searches.clone();
+        parser.set_logger(Some(Box::new(move |_, message| {
+            if message.starts_with("search_repetition_run") {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        })));
+        let edited = parser.parse(&source, Some(&tree)).unwrap();
+        parser.set_logger(None);
+        let fresh = parser.parse(&source, None).unwrap();
+        assert_eq!(edited.root_node().to_sexp(), fresh.root_node().to_sexp());
+        searches.load(std::sync::atomic::Ordering::Relaxed)
+    };
+
+    let short = searches_after_one_edit(300);
+    let long = searches_after_one_edit(3000);
+    assert!(short > 0, "no repetition was searched");
+    assert!(
+        long <= short * 2,
+        "one edit made {short} searches in 300 items, {long} in 3000"
+    );
+}
+
 #[test]
 fn test_parsing_after_random_edits_of_a_repetition_equals_a_fresh_parse() {
     let (parser_name, parser_code) =
